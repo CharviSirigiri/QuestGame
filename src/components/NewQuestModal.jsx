@@ -1,7 +1,8 @@
-import { useState } from 'react'
+﻿import { useState } from 'react'
 import { X, Sparkles, Loader2, Plus } from 'lucide-react'
 import { supabase } from '../lib/supabaseClient'
 import { DIFFICULTY, bossMaxHp } from '../lib/gameLogic'
+import { inferBossTypeFromQuest } from '../lib/bossTypes'
 
 export default function NewQuestModal({ open, onClose, onCreated, userId }) {
   const [title, setTitle] = useState('')
@@ -16,8 +17,12 @@ export default function NewQuestModal({ open, onClose, onCreated, userId }) {
   if (!open) return null
 
   const resetAndClose = () => {
-    setTitle(''); setNotes(''); setDuration(25); setDifficulty('normal')
-    setSteps([]); setAiError('')
+    setTitle('')
+    setNotes('')
+    setDuration(25)
+    setDifficulty('normal')
+    setSteps([])
+    setAiError('')
     onClose()
   }
 
@@ -32,7 +37,7 @@ export default function NewQuestModal({ open, onClose, onCreated, userId }) {
       if (error) throw error
       setSteps(data?.steps ?? [])
     } catch (err) {
-      setAiError("Couldn't reach the AI helper — you can still add steps by hand, or just start the quest as-is.")
+      setAiError("Couldn't reach the AI helper - you can still add steps by hand, or just start the quest as-is.")
     } finally {
       setAiLoading(false)
     }
@@ -42,6 +47,7 @@ export default function NewQuestModal({ open, onClose, onCreated, userId }) {
     if (!title.trim()) return
     setSaving(true)
     const maxHp = bossMaxHp(duration, difficulty)
+    const bossType = inferBossTypeFromQuest(title, notes)
     const { data: quest, error } = await supabase
       .from('quests')
       .insert({
@@ -52,6 +58,7 @@ export default function NewQuestModal({ open, onClose, onCreated, userId }) {
         duration_minutes: duration,
         boss_max_hp: maxHp,
         boss_current_hp: maxHp,
+        boss_type: bossType,
       })
       .select()
       .single()
@@ -96,7 +103,7 @@ export default function NewQuestModal({ open, onClose, onCreated, userId }) {
             value={notes}
             onChange={(e) => setNotes(e.target.value)}
             rows={2}
-            placeholder="Anything that'll help — context, blockers, where to find things"
+            placeholder="Anything that'll help - context, blockers, where to find things"
             className="mt-1.5 w-full rounded-xl bg-ink-softer border border-line px-3.5 py-2.5 text-paper placeholder:text-mist/60 resize-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gold"
           />
         </label>
@@ -134,7 +141,7 @@ export default function NewQuestModal({ open, onClose, onCreated, userId }) {
           className="w-full flex items-center justify-center gap-2 rounded-xl border border-line bg-ink-softer px-4 py-2.5 font-display text-sm font-medium text-paper hover:border-gold/60 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
         >
           {aiLoading ? <Loader2 size={16} className="animate-spin" /> : <Sparkles size={16} className="text-gold" />}
-          {aiLoading ? 'Breaking it down…' : 'Break this into tiny steps'}
+          {aiLoading ? 'Breaking it down...' : 'Break this into tiny steps'}
         </button>
         {aiError && <p className="mt-2 text-xs text-boss">{aiError}</p>}
 
@@ -155,7 +162,7 @@ export default function NewQuestModal({ open, onClose, onCreated, userId }) {
           className="mt-5 w-full flex items-center justify-center gap-2 rounded-full bg-gold text-ink font-display font-semibold px-4 py-3 hover:brightness-105 active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed transition-all"
         >
           {saving ? <Loader2 size={16} className="animate-spin" /> : <Plus size={16} />}
-          {saving ? 'Summoning boss…' : 'Start quest'}
+          {saving ? 'Summoning boss...' : 'Start quest'}
         </button>
       </div>
     </div>

@@ -72,9 +72,4 @@ supabase/
   functions/decompose-quest/  Edge Function calling Gemini for AI task breakdown
 ```
 
-## Ideas for the next pass
 
-- Malay-language support to match the AI Health Companion pattern (English-first, i18n deferred)
-- Boss "types" / visuals per difficulty tier
-- Weekly recap screen (no streaks — just "here's what you fought this week")
-- Shareable victory cards for social accountability without public streak pressure

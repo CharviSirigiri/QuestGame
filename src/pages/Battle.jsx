@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+﻿import { useEffect, useMemo, useRef, useState } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { Play, Pause, Flag, PartyPopper, Check } from 'lucide-react'
 import Navbar from '../components/Navbar'
@@ -6,9 +6,26 @@ import HpBar from '../components/HpBar'
 import DamagePopup from '../components/DamagePopup'
 import { useAuth } from '../context/AuthContext'
 import { supabase } from '../lib/supabaseClient'
-import { xpForCompletion } from '../lib/gameLogic'
+import { getActivePerks, hasPerk } from '../lib/perks'
+import { rollLootDrop } from '../lib/loot'
+import {
+  buildBattleResult,
+  commitBattleFocusStreak,
+  createBattleMetrics,
+  advanceBattleFocusStreak,
+  recordBattleHit,
+} from '../lib/battleResults'
+import { xpForCompletion, getBossPhase, resolveBattleHit, getBossPhaseTransition } from '../lib/gameLogic'
+import {
+  clearBattleSnapshot,
+  getBattleStorageKey,
+  getIdleEnrageState,
+  loadBattleSnapshot,
+  rehydrateBattleSnapshot,
+  saveBattleSnapshot,
+} from '../lib/battleSession'
 
-const TICK_SECONDS = 5 // how often a "hit" lands — frequent enough to feel alive, not so often it's noisy
+const TICK_SECONDS = 5 // how often a "hit" lands - frequent enough to feel alive, not so often it's noisy
 
 export default function Battle() {
   const { questId } = useParams()
@@ -22,8 +39,25 @@ export default function Battle() {
   const [running, setRunning] = useState(false)
   const [hits, setHits] = useState([])
   const [victory, setVictory] = useState(false)
+  const [battleResult, setBattleResult] = useState(null)
+  const [phase, setPhase] = useState(1)
+  const [phaseEvents, setPhaseEvents] = useState([])
+  const [pauseStartedAt, setPauseStartedAt] = useState(null)
+  const [pauseHpFloor, setPauseHpFloor] = useState(null)
+  const [idlePausing, setIdlePausing] = useState(false)
+  const [idlePausedSeconds, setIdlePausedSeconds] = useState(0)
   const sessionStartRef = useRef(null)
   const lastTickRef = useRef(0)
+  const phaseRef = useRef(1)
+  const battleMetricsRef = useRef(createBattleMetrics())
+  const battleKey = useMemo(() => {
+    if (!user?.id || !questId) return null
+    return getBattleStorageKey({ userId: user.id, questId })
+  }, [user?.id, questId])
+
+  useEffect(() => {
+    phaseRef.current = phase
+  }, [phase])
 
   useEffect(() => {
     async function load() {
@@ -32,11 +66,54 @@ export default function Battle() {
         supabase.from('quest_steps').select('*').eq('quest_id', questId).order('order_index'),
       ])
       setQuest(q)
-      setCurrentHp(q?.boss_current_hp ?? 0)
       setSteps(s ?? [])
+
+      const baseHp = q?.boss_current_hp ?? 0
+      const basePhase = getBossPhase(baseHp, q?.boss_max_hp ?? 1)
+      const snapshot = battleKey ? rehydrateBattleSnapshot(loadBattleSnapshot(battleKey), q?.boss_max_hp ?? 1) : null
+
+      if (snapshot && snapshot.questId === questId && snapshot.userId === user?.id) {
+        const restoredHp = typeof snapshot.currentHp === 'number' ? snapshot.currentHp : baseHp
+        const restoredElapsed = typeof snapshot.elapsed === 'number' ? snapshot.elapsed : 0
+        const restoredRunning = Boolean(snapshot.running)
+        const restoredPhase = getBossPhase(restoredHp, q?.boss_max_hp ?? 1)
+        const restoredPauseStartedAt = snapshot.pauseStartedAt ?? null
+        const restoredPauseHpFloor = snapshot.pauseHpFloor ?? null
+        const restoredPauseSeconds = snapshot.idlePausedSeconds ?? 0
+        setCurrentHp(restoredHp)
+        setElapsed(restoredElapsed)
+        setRunning(restoredRunning)
+        setPhase(restoredPhase)
+        phaseRef.current = restoredPhase
+        setPauseStartedAt(restoredPauseStartedAt)
+        setPauseHpFloor(restoredPauseHpFloor)
+        setIdlePausing(Boolean(snapshot.idleEnrageActive))
+        setIdlePausedSeconds(restoredPauseSeconds)
+        sessionStartRef.current = snapshot.sessionStartAt ?? null
+        lastTickRef.current = snapshot.lastTickAt ?? 0
+        battleMetricsRef.current = snapshot.battleMetrics ?? createBattleMetrics()
+        setPhaseEvents(snapshot.phaseEvents ?? [])
+      } else {
+        setCurrentHp(baseHp)
+        setElapsed(0)
+        setRunning(false)
+        setPhase(basePhase)
+        phaseRef.current = basePhase
+        setPauseStartedAt(null)
+        setPauseHpFloor(null)
+        setIdlePausing(false)
+        setIdlePausedSeconds(0)
+        sessionStartRef.current = null
+        lastTickRef.current = 0
+        battleMetricsRef.current = createBattleMetrics()
+        setPhaseEvents([])
+      }
+
+      setBattleResult(null)
     }
+
     load()
-  }, [questId])
+  }, [battleKey, questId, user?.id])
 
   const totalSeconds = quest ? quest.duration_minutes * 60 : 0
   const damagePerTick = quest ? quest.boss_max_hp / (totalSeconds / TICK_SECONDS) : 0
@@ -44,32 +121,102 @@ export default function Battle() {
   const mm = String(Math.floor(remaining / 60)).padStart(2, '0')
   const ss = String(remaining % 60).padStart(2, '0')
 
-  // Main ticking loop
   useEffect(() => {
-    if (!running || !quest || victory) return
+    if (!battleKey || !quest) return
+    saveBattleSnapshot(battleKey, {
+      questId: quest.id,
+      userId: user?.id,
+      currentHp: currentHp ?? 0,
+      elapsed,
+      running,
+      phase,
+      pauseStartedAt,
+      pauseHpFloor,
+      lastTickAt: lastTickRef.current,
+      sessionStartAt: sessionStartRef.current,
+      phaseEvents: phaseEvents.slice(-5),
+      battleMetrics: battleMetricsRef.current,
+    })
+  }, [battleKey, currentHp, elapsed, running, phase, pauseStartedAt, pauseHpFloor, phaseEvents, quest, user?.id])
+
+  useEffect(() => {
+    if (!quest || victory) return
     const interval = setInterval(() => {
       setElapsed((prev) => {
-        const next = prev + 1
-        if (next - lastTickRef.current >= TICK_SECONDS) {
-          lastTickRef.current = next
-          const amount = Math.round(damagePerTick)
-          setCurrentHp((hp) => Math.max(0, hp - amount))
-          setHits((h) => [...h.slice(-4), { id: `${Date.now()}-${Math.random()}`, amount }])
+        if (running) {
+          const nextElapsed = prev + 1
+          advanceBattleFocusStreak(battleMetricsRef.current, 1)
+          if (nextElapsed - lastTickRef.current >= TICK_SECONDS) {
+            lastTickRef.current = nextElapsed
+            setCurrentHp((hp) => {
+              const result = resolveBattleHit({
+                currentHp: hp ?? 0,
+                maxHp: quest.boss_max_hp,
+                baseDamage: damagePerTick,
+              })
+
+              if (result.phaseChanged && result.phaseTransition) {
+                phaseRef.current = result.phase
+                setPhase(result.phase)
+                setPhaseEvents((events) => [...events.slice(-4), result.phaseTransition])
+              }
+
+              recordBattleHit(battleMetricsRef.current, { crit: result.crit })
+              setHits((h) => [
+                ...h.slice(-4),
+                { id: `${Date.now()}-${Math.random()}`, amount: result.damage, crit: result.crit },
+              ])
+
+              return result.nextHp
+            })
+          }
+          return nextElapsed
         }
-        return next
+
+        if (pauseStartedAt !== null) {
+          const idle = getIdleEnrageState({
+            currentHp: currentHp ?? 0,
+            maxHp: quest.boss_max_hp,
+            pauseStartedAt,
+            pauseHpFloor: pauseHpFloor ?? currentHp ?? 0,
+          })
+
+          if (idle.pausedSeconds !== idlePausedSeconds) {
+            setIdlePausedSeconds(idle.pausedSeconds)
+          }
+          setIdlePausing(idle.enrageActive)
+          if (idle.currentHp !== currentHp) {
+            const nextPhase = getBossPhase(idle.currentHp, quest.boss_max_hp)
+            const prevPhase = phaseRef.current
+            setCurrentHp(idle.currentHp)
+            if (nextPhase !== prevPhase) {
+              const transition = getBossPhaseTransition(currentHp ?? 0, idle.currentHp, quest.boss_max_hp)
+              if (transition) {
+                phaseRef.current = transition.to
+                setPhase(transition.to)
+                setPhaseEvents((events) => [...events.slice(-4), transition])
+              }
+            }
+          }
+        }
+
+        return prev
       })
     }, 1000)
     return () => clearInterval(interval)
-  }, [running, quest, damagePerTick, victory])
+  }, [running, quest, damagePerTick, victory, pauseStartedAt, pauseHpFloor, currentHp, idlePausedSeconds])
 
-  // Prune old popups
+  useEffect(() => {
+    if (!running || sessionStartRef.current !== null || !quest) return
+    sessionStartRef.current = Date.now()
+  }, [running, quest])
+
   useEffect(() => {
     if (hits.length === 0) return
     const t = setTimeout(() => setHits((h) => h.slice(1)), 1100)
     return () => clearTimeout(t)
   }, [hits])
 
-  // Boss defeated
   useEffect(() => {
     if (currentHp !== null && currentHp <= 0 && quest && !victory) {
       finishBattle(true)
@@ -78,16 +225,30 @@ export default function Battle() {
   }, [currentHp])
 
   const startPause = () => {
-    if (!running && sessionStartRef.current === null) sessionStartRef.current = Date.now()
-    setRunning((r) => !r)
+    if (running) {
+      commitBattleFocusStreak(battleMetricsRef.current)
+      setRunning(false)
+      setPauseStartedAt(Date.now())
+      setPauseHpFloor(currentHp ?? 0)
+      setIdlePausing(false)
+      setIdlePausedSeconds(0)
+      return
+    }
+
+    setRunning(true)
+    setPauseStartedAt(null)
+    setPauseHpFloor(null)
+    setIdlePausing(false)
+    setIdlePausedSeconds(0)
   }
 
   async function persistProgress(completed) {
-    if (!quest) return
+    if (!quest) return { xpEarned: 0, lootDrop: null }
+    const endedAt = new Date().toISOString()
     await supabase.from('quests').update({
       boss_current_hp: Math.max(0, Math.round(currentHp)),
       status: completed ? 'defeated' : quest.status,
-      defeated_at: completed ? new Date().toISOString() : null,
+      defeated_at: completed ? endedAt : null,
     }).eq('id', quest.id)
 
     await supabase.from('focus_sessions').insert({
@@ -97,27 +258,69 @@ export default function Battle() {
       actual_seconds: elapsed,
       damage_dealt: Math.round(quest.boss_current_hp - Math.max(0, currentHp)),
       completed,
-      ended_at: new Date().toISOString(),
+      ended_at: endedAt,
     })
 
+    let xpEarned = 0
+    let lootDrop = null
+
     if (completed) {
-      const xpGain = xpForCompletion(quest.duration_minutes, quest.difficulty)
+      xpEarned = xpForCompletion(quest.duration_minutes, quest.difficulty)
       const { data: profile } = await supabase.from('profiles').select('xp, bosses_defeated').eq('id', user.id).single()
       await supabase.from('profiles').update({
-        xp: (profile?.xp ?? 0) + xpGain,
+        xp: (profile?.xp ?? 0) + xpEarned,
         bosses_defeated: (profile?.bosses_defeated ?? 0) + 1,
       }).eq('id', user.id)
+
+      const activePerks = await getActivePerks(supabase, user.id).catch(() => [])
+      const hasLootLuck = hasPerk(activePerks, 'loot_luck')
+      lootDrop = rollLootDrop({ hasLootLuck })
+
+      if (lootDrop) {
+        await supabase.from('inventory').insert({
+          user_id: user.id,
+          quest_id: quest.id,
+          item_id: lootDrop.item_id,
+          item_title: lootDrop.title,
+          item_description: lootDrop.description,
+          item_theme_key: lootDrop.theme_key,
+          drop_chance: lootDrop.dropChance,
+          dropped_at: lootDrop.droppedAt,
+        })
+      }
     }
+
+    return { xpEarned, lootDrop }
   }
 
   async function finishBattle(completed) {
+    commitBattleFocusStreak(battleMetricsRef.current)
     setRunning(false)
-    await persistProgress(completed)
+    setPauseStartedAt(null)
+    setPauseHpFloor(null)
+    setIdlePausing(false)
+    setIdlePausedSeconds(0)
+    if (battleKey) clearBattleSnapshot(battleKey)
+
+    const progress = await persistProgress(completed)
+    const result = buildBattleResult({
+      quest,
+      completed,
+      currentHp,
+      elapsedSeconds: elapsed,
+      totalSeconds,
+      xpEarned: progress.xpEarned,
+      lootDrop: progress.lootDrop,
+      metrics: battleMetricsRef.current,
+    })
+
+    setBattleResult(result)
     if (completed) {
       setVictory(true)
     } else {
       navigate('/dashboard')
     }
+    return result
   }
 
   const toggleStep = async (step) => {
@@ -126,12 +329,14 @@ export default function Battle() {
   }
 
   const xpPreview = useMemo(() => (quest ? xpForCompletion(quest.duration_minutes, quest.difficulty) : 0), [quest])
+  const latestPhaseEvent = phaseEvents[phaseEvents.length - 1]
+  const victoryXp = battleResult?.awards?.xpEarned ?? xpPreview
 
   if (!quest) {
     return (
       <div className="min-h-screen bg-ink">
         <Navbar />
-        <p className="text-center text-mist font-hud text-sm mt-16">Loading the battlefield…</p>
+        <p className="text-center text-mist font-hud text-sm mt-16">Loading the battlefield...</p>
       </div>
     )
   }
@@ -143,8 +348,8 @@ export default function Battle() {
         <div className="flex-1 flex flex-col items-center justify-center px-5 text-center">
           <PartyPopper size={48} className="text-gold mb-4" />
           <h1 className="font-display font-bold text-3xl mb-2">Boss defeated</h1>
-          <p className="text-mist mb-1">"{quest.title}" — done.</p>
-          <p className="font-hud text-gold text-sm mb-8">+{xpPreview} XP</p>
+          <p className="text-mist mb-1">"{quest.title}" - done.</p>
+          <p className="font-hud text-gold text-sm mb-8">+{victoryXp} XP</p>
           <button
             onClick={() => navigate('/dashboard')}
             className="rounded-full bg-gold text-ink font-display font-semibold px-6 py-3 hover:brightness-105 active:scale-[0.98] transition-all"
@@ -175,6 +380,19 @@ export default function Battle() {
             </div>
           </div>
           <HpBar current={currentHp} max={quest.boss_max_hp} size="lg" />
+          <div className="mt-3 text-center space-y-1">
+            <p className="font-hud text-[11px] uppercase tracking-[0.3em] text-mist">Phase {phase}/3</p>
+            {latestPhaseEvent && (
+              <p className="font-hud text-[11px] uppercase tracking-[0.25em] text-gold">
+                Phase shift {latestPhaseEvent.from} → {latestPhaseEvent.to}
+              </p>
+            )}
+            {!running && pauseStartedAt && (
+              <p className={`font-hud text-[11px] uppercase tracking-[0.25em] ${idlePausing ? 'text-boss' : 'text-mist'}`}>
+                Paused {Math.floor(idlePausedSeconds / 60)}:{String(idlePausedSeconds % 60).padStart(2, '0')} - {idlePausing ? 'idle enrage active' : 'no enrage yet'}
+              </p>
+            )}
+          </div>
 
           <div className="text-center mt-8 mb-6">
             <span className="font-hud text-6xl font-bold tabular-nums tracking-tight">{mm}:{ss}</span>
@@ -195,7 +413,8 @@ export default function Battle() {
               <Flag size={16} /> Retreat
             </button>
           </div>
-          <p className="text-center text-xs text-mist mt-4">Retreating banks your progress — the boss stays hurt. No penalty, come back anytime.</p>
+          <p className="text-center text-xs text-mist mt-4">Retreating banks your progress - the boss stays hurt. No penalty, come back anytime.</p>
+          <p className="text-center text-[11px] text-mist mt-2">If you leave the fight paused for more than 90 seconds, the boss starts regenerating 1% max HP every 10 seconds until it reaches the HP it had when you paused.</p>
         </div>
 
         {steps.length > 0 && (
